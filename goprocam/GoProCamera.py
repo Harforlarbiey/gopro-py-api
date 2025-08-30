@@ -21,14 +21,35 @@ class GoPro:
 
     # Main functions:
 
-    def __init__(self, camera="detect", ip_address="10.5.5.9", mac_address="AA:BB:CC:DD:EE:FF", debug=True):
+    @staticmethod
+    def getWebcamIP(device="usb0"):
+        import netifaces
+        if device in netifaces.interfaces():
+            address = netifaces.ifaddresses(
+                device)[netifaces.AF_INET][0]["addr"].split(".")
+            address[len(address) - 1] = "51"
+            return ".".join(address)
+        return "10.5.5.9"
+
+    def __renewWebcamIP(self):
+        import netifaces
+        while self._webcam_device not in netifaces.interfaces():
+            time.sleep(0.1)
+        if self._webcam_device in netifaces.interfaces():
+            while netifaces.AF_INET not in netifaces.ifaddresses(self._webcam_device):
+                time.sleep(0.1)
+        self.ip_addr = self.getWebcamIP(self._webcam_device)
+
+    def __init__(self, camera="detect", ip_address="10.5.5.9", mac_address="AA:BB:CC:DD:EE:FF", debug=True, webcam_device="usb0"):
         if sys.version_info[0] < 3:
             print("Needs Python v3, run again on a virtualenv or install Python 3")
             exit()
         self.ip_addr = ip_address
         self._camera = ""
+        self._camera_model_name = ""
         self._mac_address = mac_address
         self._debug = debug
+        self._webcam_device = webcam_device
         try:
             from getmac import get_mac_address
             self._mac_address = get_mac_address(ip=self.ip_addr)
@@ -54,20 +75,23 @@ class GoPro:
 
     def KeepAlive(self):
         """Sends keep alive packet"""
+        if self._camera_model_name == "HERO8 Black":
+            keep_alive_payload = "_GPHD_:1:0:2:0.000000\n".encode()
+        else:
+            keep_alive_payload = "_GPHD_:0:0:2:0.000000\n".encode()
+
         while True:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.sendto("_GPHD_:0:0:2:0.000000\n".encode(),
-                        (self.ip_addr, 8554))
+            sock.sendto(keep_alive_payload, (self.ip_addr, 8554))
             time.sleep(2500/1000)
 
     def getPassword(self):
         """Gets password from Hero3, Hero3+ cameras"""
         try:
-            PASSWORD = self._request("bacpac/sd")
-            password = str(PASSWORD, "utf-8")
+            password = str(self._request("bacpac/sd"), "utf-8")
             password_parsed = re.sub(r"\W+", "", password)
             return password_parsed
-        except (HTTPError, URLError) as error:
+        except (HTTPError, URLError):
             return ""
         except timeout:
             return ""
@@ -86,7 +110,7 @@ class GoPro:
                     json_data = json.loads(req)
                     if json_data["status"]["31"] >= 1:
                         connectedStatus = True
-        except (HTTPError, URLError) as error:
+        except (HTTPError, URLError):
             self._prepare_gpcontrol()
         except timeout:
             self._prepare_gpcontrol()
@@ -101,14 +125,15 @@ class GoPro:
         if param != "" and value == "":
             uri = "%s%s/%s/%s" % ("https://" if _isHTTPS else "http://",
                                   self.ip_addr, path, param)
-            return urllib.request.urlopen(uri, timeout=_timeout, context=_context).read().decode("utf-8")
         elif param != "" and value != "":
             uri = "%s%s/%s/%s/%s" % ("https://" if _isHTTPS else "http://",
                                      self.ip_addr, path, param, value)
-            return urllib.request.urlopen(uri, timeout=_timeout, context=_context).read().decode("utf-8")
         elif param == "" and value == "":
             uri = "%s%s/%s" % ("https://" if _isHTTPS else "http://",
                                self.ip_addr, path)
+        if self._camera == constants.Camera.Interface.Auth:
+            return urllib.request.urlopen(uri, timeout=_timeout, context=_context).read()
+        else:
             return urllib.request.urlopen(uri, timeout=_timeout, context=_context).read().decode("utf-8")
 
     def gpControlSet(self, param, value):
@@ -124,7 +149,7 @@ class GoPro:
         """sends Parameter gpControl/command"""
         try:
             return self._request("gp/gpControl/command/" + param)
-        except (HTTPError, URLError) as error:
+        except (HTTPError, URLError):
             return ""
         except timeout:
             return ""
@@ -133,10 +158,31 @@ class GoPro:
         """sends Parameter to gpControl/execute"""
         try:
             return self._request("gp/gpControl/execute?" + param)
-        except (HTTPError, URLError) as error:
+        except (HTTPError, URLError):
             return ""
         except timeout:
             return ""
+
+    def gpWebcam(self, param):
+        """sends Parameter to gpWebcam"""
+        try:
+            return self._request("gp/gpWebcam/" + param)
+        except (HTTPError, URLError):
+            return ""
+        except timeout:
+            return ""
+
+    def gpTurboCommand(self, param):
+        """sends Parameter to gpTurbo"""
+        try:
+            return self._request("gp/gpTurbo/" + param)
+        except (HTTPError, URLError):
+            return ""
+        except timeout:
+            return ""
+
+    def __isWebcam(self):
+        return self.ip_addr.startswith("172") and self.ip_addr.endswith("51")
 
     def sendCamera(self, param, value=""):
         """sends Parameter and value to /camera/"""
@@ -164,7 +210,7 @@ class GoPro:
             value_notempty = str("&p=%" + value)
         try:
             return self._request("bacpac/" + param + "?t=" +
-                          self.getPassword() + value_notempty)
+                                 self.getPassword() + value_notempty)
         except (HTTPError, URLError) as error:
             print("Error code:" + str(error.code) +
                   "\nMake sure the connection to the WiFi camera is still active.")
@@ -182,12 +228,13 @@ class GoPro:
             try:
                 response_raw = self._request("gp/gpControl")
                 jsondata = json.loads(response_raw)
+                self._camera_model_name = jsondata["info"]["model_name"]
                 response = jsondata["info"]["firmware_version"]
                 response_parsed = 3
                 exception_found = False
                 if "HD" in response:
                     response_parsed = response.split("HD")[1][0]
-                exceptions = ["HX", "FS", "HD3.02", "H18"]
+                exceptions = ["HX", "FS", "HD3.02", "H18", "H19"]
                 for camera in exceptions:
                     if camera in response:
                         exception_found = True
@@ -202,14 +249,14 @@ class GoPro:
                     response = self._request("camera/cv")
                     if b"Hero3" in response:  # should detect HERO3/3+
                         self._camera = constants.Camera.Interface.Auth
-            except (HTTPError, URLError) as error:
+            except (HTTPError, URLError):
                 try:
                     response = self._request("camera/cv")
                     if b"Hero3" in response:  # should detect HERO3/3+
                         self._camera = constants.Camera.Interface.Auth
                     else:
                         self._prepare_gpcontrol()
-                except (HTTPError, URLError) as error:
+                except (HTTPError, URLError):
                     self.power_on(self._mac_address)
                     time.sleep(5)
                 except timeout:
@@ -254,14 +301,14 @@ class GoPro:
                 req = self._request("gp/gpControl/status")
 
                 return req
-            except (HTTPError, URLError) as error:
+            except (HTTPError, URLError):
                 return ""
             except timeout:
                 return ""
         elif self.whichCam() == constants.Camera.Interface.Auth:
             try:
                 return self._request("camera/sx?t=" + self.getPassword())
-            except (HTTPError, URLError) as error:
+            except (HTTPError, URLError):
                 return ""
             except timeout:
                 return ""
@@ -289,7 +336,7 @@ class GoPro:
                 else:
                     parsed_info = parse_read["info"][option]
                 return parsed_info
-            except (HTTPError, URLError) as error:
+            except (HTTPError, URLError):
                 return ""
             except timeout:
                 return ""
@@ -301,7 +348,7 @@ class GoPro:
                     parsed = re.sub(r"\W+", "", str(data))
                     print(parsed)
                     return parsed  # an error is raised in take_photo if no value is returned
-                except (HTTPError, URLError) as error:
+                except (HTTPError, URLError):
                     return ""
                 except timeout:
                     return ""
@@ -312,7 +359,7 @@ class GoPro:
                     parsed = re.sub(r"\W+", "", str(data))
                     print(parsed)
                     return parsed  # an error is raised in take_photo if no value is returned
-                except (HTTPError, URLError) as error:
+                except (HTTPError, URLError):
                     return ""
                 except timeout:
                     return ""
@@ -412,7 +459,7 @@ class GoPro:
         sock.sendto(message, (self.ip_addr, 7))
 
     def pair(self, usepin=True):
-        """This is a pairing procedure needed for HERO4 and HERO5 cameras. When those type GoPro camera are purchased the GoPro Mobile app needs an authentication code when pairing the camera to a mobile device for the first time. 
+        """This is a pairing procedure needed for HERO4 and HERO5 cameras. When those type GoPro camera are purchased the GoPro Mobile app needs an authentication code when pairing the camera to a mobile device for the first time.
         The code is useless afterwards. This function will pair your GoPro to the machine without the need of using the mobile app -- at all. """
         if usepin == False:
             paired_resp = ""
@@ -446,13 +493,13 @@ class GoPro:
         """Change video resolution and FPS
         See constants.Video.Resolution"""
         if self.whichCam() == constants.Camera.Interface.GPControl:
-            x = "constants.Video.Resolution.R" + res
-            videoRes = eval(x)
-            return self.gpControlSet(constants.Video.RESOLUTION, videoRes)
             if fps != "none":
                 x = "constants.Video.FrameRate.FR" + fps
                 videoFps = eval(x)
                 return self.gpControlSet(constants.Video.FRAME_RATE, videoFps)
+            x = "constants.Video.Resolution.R" + res
+            videoRes = eval(x)
+            return self.gpControlSet(constants.Video.RESOLUTION, videoRes)
         elif self.whichCam() == constants.Camera.Interface.Auth:
             if res == "4k":
                 return self.sendCamera(
@@ -497,13 +544,14 @@ class GoPro:
             print("wait " + str(timer) + " seconds.")
         time.sleep(timer)
         self.shutter(constants.start)
-
+        if self.__isWebcam():
+            self.__renewWebcamIP()
         if self.whichCam() == constants.Camera.Interface.GPControl:
-            ready = int(self.getStatus(constants.Status.Status,
-                                       constants.Status.STATUS.IsBusy))
-            while ready == 1:
-                ready = int(self.getStatus(constants.Status.Status,
-                                           constants.Status.STATUS.IsBusy))
+            ready = self.getStatus(constants.Status.Status,
+                                   constants.Status.STATUS.IsBusy)
+            while ready == "1" or ready == "":
+                ready = self.getStatus(constants.Status.Status,
+                                       constants.Status.STATUS.IsBusy)
             return self.getMedia()
         elif self.whichCam() == constants.Camera.Interface.Auth:
             ready = str(self.getStatus(constants.Hero3Status.IsRecording))
@@ -554,6 +602,10 @@ class GoPro:
         """Resets video/photo/multishot protune values"""
         return self.gpControlCommand(r + "/protune/reset")
 
+    def factoryReset(self):
+        """Factory reset camera"""
+        return self.gpControlCommand("system/factory/reset")
+
     def setZoom(self, zoomLevel):
         """Sets camera zoom (Hero6/Hero7), zoomLevel is an integer"""
         if zoomLevel >= 0 and zoomLevel <= 100:
@@ -575,7 +627,7 @@ class GoPro:
                     for i2 in i["fs"]:
                         file_lo = i2["n"]
                 return "http://" + self.ip_addr + "/videos/DCIM/" + folder + "/" + file_lo
-            except (HTTPError, URLError) as error:
+            except (HTTPError, URLError):
                 return ""
             except timeout:
                 return ""
@@ -604,7 +656,7 @@ class GoPro:
                         file_2 = mediaitem2["n"]
 
             return ["http://" + self.ip_addr + "/videos/DCIM/" + folder_1 + "/" + file_1, "http://" + self.ip_addr + "/videos2/DCIM/" + folder_2 + "/" + file_2]
-        except (HTTPError, URLError) as error:
+        except (HTTPError, URLError):
             return ""
         except timeout:
             return ""
@@ -662,7 +714,7 @@ class GoPro:
                     return file
                 elif option == "size":
                     return self.parse_value("media_size", int(size))
-        except (HTTPError, URLError) as error:
+        except (HTTPError, URLError):
             return ""
         except timeout:
             return ""
@@ -718,10 +770,28 @@ class GoPro:
                             for folder in json_parse["media"]:
                                 for item in folder["fs"]:
                                     print(item["n"])
-        except (HTTPError, URLError) as error:
+        except (HTTPError, URLError):
             return ""
         except timeout:
             return ""
+
+    ##
+    # Webcam utils
+    ##
+
+    def startWebcam(self, resolution="1080p"):
+        return self.gpWebcam("START?res=" + resolution)
+
+    def stopWebcam(self):
+        return self.gpWebcam("STOP")
+
+    def webcamFOV(self, fov="0"):
+        return self.gpWebcam("SETTINGS?fov=" + fov)
+
+    def getWebcamPreview(self):
+        subprocess.Popen(
+            "vlc --network-caching=300 --sout-x264-preset=ultrafast --sout-x264-tune=zerolatency --sout-x264-vbv-bufsize 0 --sout-transcode-threads 4 --no-audio udp://@:8554", shell=True)
+
     ##
     # Misc media utils
     ##
@@ -1138,12 +1208,12 @@ class GoPro:
         if option == "start":
             if self.whichCam() == constants.Camera.Interface.GPControl:
                 return self.gpControlExecute(
-                    "p1=gpStream&a1=proto_v2&c1=restart")
+                    "p1=gpStream&c1=restart")
             else:
                 return self.sendCamera("PV", "02")
         if option == "stop":
             if self.whichCam() == constants.Camera.Interface.GPControl:
-                return self.gpControlExecute("p1=gpStream&a1=proto_v2&c1=stop")
+                return self.gpControlExecute("p1=gpStream&c1=stop")
             else:
                 return self.sendCamera("PV", "00")
 
@@ -1337,9 +1407,9 @@ class GoPro:
                 if value == "06":
                     return "1min"
             if param == constants.Hero3Status.LED or \
-                param == constants.Hero3Status.Beep or \
-                param == constants.Hero3Status.SpotMeter or \
-                param == constants.Hero3Status.IsRecording:
+                    param == constants.Hero3Status.Beep or \
+                    param == constants.Hero3Status.SpotMeter or \
+                    param == constants.Hero3Status.IsRecording:
                 if value == "00":
                     return "OFF"
                 if value == "01":
@@ -1447,3 +1517,10 @@ class GoPro:
                                                        self.getStatus(constants.Hero3Status.LED)))
             print("recording: " + self.parse_value(constants.Hero3Status.IsRecording,
                                                    self.getStatus(constants.Hero3Status.IsRecording)))
+
+    def renewWebcamIP(self):
+        self.__renewWebcamIP()
+        return self.getWebcamIP()
+
+    def gpTurbo(self, param):
+        return self.gpTurboCommand("?p=" + param)
